@@ -4,13 +4,13 @@ mod db;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 use dns::parse_query;
 use db::QueryRecord;
-use crate::dns::Query;
+use crate::dns::{parse_header, Query};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()>{
@@ -42,11 +42,8 @@ async fn main() -> anyhow::Result<()>{
         let packet = packet.to_vec();
 
         tokio::spawn(async move {
-            match handle_query(arc_socket, db_tx, packet, src, query).await{
-                Ok(_) => {},
-                Err(e) => {
-                    warn!(client = %src, error = %e, domain=%domain, "handle query failed");
-                }
+            if let Err(e) = handle_query(arc_socket, db_tx, packet, src, query).await{
+                warn!(client = %src, error = %e, domain=%domain, "handle query failed");
             }
         });
     }
@@ -71,26 +68,41 @@ async fn handle_query(
     query: Query
 ) -> anyhow::Result<()> {
     info!(client = %src, domain = %query.question.name, qtype = query.question.qtype, "query received");
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
+    let timer = Instant::now();
+
+    let forward_result = forward(&packet, "1.1.1.1:53").await;
+    let elapsed_ms = timer.elapsed().as_millis() as u32;
+
+    let (rcode, action, latency_ms) = match forward_result {
+        Ok(reply) => {
+            if let Err(e) = socket.send_to(&reply, src).await {
+                warn!(client = %src, error = %e, domain = %query.question.name, "send reply failed");
+            }
+            let rcode = parse_header(&reply).map(|h| h.flags.rcode);
+            let latency_ms = Some(elapsed_ms);
+            let action = "forwarded".to_string();
+            (rcode, action, latency_ms)
+        },
+        Err(e) => {
+            warn!(client = %src, error = %e, domain = %query.question.name, "forward failed");
+            (None, "failed".to_string(), None)
+        }
+    };
 
     let record = QueryRecord {
-        ts: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64,
+        ts,
         client_ip: src.ip().to_string(),
         domain: query.question.name.to_lowercase(),
         qtype: query.question.qtype,
+        rcode,
+        latency_ms,
+        action
     };
 
     if let Err(e) = db_tx.send(record) {
         error!(error = %e, "db writer is gone");
     }
-
-    match forward(&packet, "1.1.1.1:53").await {
-        Ok(reply) => {
-            if let Err(e) = socket.send_to(&reply, src).await {
-                warn!(client = %src, error = %e, domain = %query.question.name, "send reply failed");
-            }
-        },
-        Err(e) => warn!(client = %src, error = %e, domain = %query.question.name, "forward failed"),
-    };
 
     Ok(())
 }
