@@ -1,5 +1,6 @@
 use std::sync::mpsc::{channel, Sender};
 use rusqlite::{params, Connection};
+use tracing::error;
 
 pub struct QueryRecord{
     pub ts: i64,
@@ -61,7 +62,7 @@ pub fn spawn_writer(path: &str) -> anyhow::Result<Sender<QueryRecord>>{
             }
 
             if let Err(e) = insert_batch(&mut conn, &batch){
-                println!("db write failed: {}", e);
+                error!(error = %e, "db write failed");
             }
         }
     });
@@ -70,19 +71,24 @@ pub fn spawn_writer(path: &str) -> anyhow::Result<Sender<QueryRecord>>{
 }
 
 
-#[test]
-fn inserts_and_reads_back() {
-    let mut conn = Connection::open_in_memory().unwrap();
-    init_db(&conn).unwrap();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let batch = vec![
-        QueryRecord { ts: 1000, client_ip: "127.0.0.1".into(), domain: "example.com".into(), qtype: 1 },
-        QueryRecord { ts: 1001, client_ip: "127.0.0.1".into(), domain: "example.com".into(), qtype: 28 },
-    ];
-    insert_batch(&mut conn, &batch).unwrap();
+    #[test]
+    fn inserts_and_reads_back() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
 
-    let n: i64 = conn
-        .query_row("SELECT COUNT(*) FROM queries WHERE domain = ?1", params!["example.com"], |row| row.get(0))
-        .unwrap();
-    assert_eq!(n, 2);
+        let batch = vec![
+            QueryRecord { ts: 1000, client_ip: "127.0.0.1".into(), domain: "example.com".into(), qtype: 1 },
+            QueryRecord { ts: 1001, client_ip: "127.0.0.1".into(), domain: "example.com".into(), qtype: 28 },
+        ];
+        insert_batch(&mut conn, &batch).unwrap();
+
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM queries WHERE domain = ?1", params!["example.com"], |row| row.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
+    }
 }
