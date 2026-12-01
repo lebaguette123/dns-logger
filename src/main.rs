@@ -1,6 +1,8 @@
 mod dns;
 mod db;
+mod blocklist;
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -17,6 +19,10 @@ async fn main() -> anyhow::Result<()>{
     tracing_subscriber::fmt().init();
     let socket = UdpSocket::bind("127.0.0.1:53").await?;
     let socket = Arc::new(socket);
+
+    let blocklist = blocklist::load("blocklist.txt")?;
+    let blocklist = Arc::new(blocklist);
+
     let db_tx = db::spawn_writer("dns.db")?;
     let mut buf = [0u8; 4096];
 
@@ -40,9 +46,10 @@ async fn main() -> anyhow::Result<()>{
         let arc_socket = Arc::clone(&socket);
         let db_tx = db_tx.clone();
         let packet = packet.to_vec();
+        let blocklist = Arc::clone(&blocklist);
 
         tokio::spawn(async move {
-            if let Err(e) = handle_query(arc_socket, db_tx, packet, src, query).await{
+            if let Err(e) = handle_query(arc_socket, db_tx, packet, src, query, blocklist).await{
                 warn!(client = %src, error = %e, domain=%domain, "handle query failed");
             }
         });
@@ -65,7 +72,8 @@ async fn handle_query(
     db_tx: Sender<QueryRecord>,
     packet: Vec<u8>,
     src: SocketAddr,
-    query: Query
+    query: Query,
+    blocklist: Arc<HashSet<String>>
 ) -> anyhow::Result<()> {
     info!(client = %src, domain = %query.question.name, qtype = query.question.qtype, "query received");
     let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as i64;
